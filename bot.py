@@ -6,9 +6,11 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import timezone
+from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import discord
@@ -26,11 +28,10 @@ cooldowns = {}
 lock = asyncio.Lock()
 ready = asyncio.Event()
 archive_slot = asyncio.Semaphore(1)
-ARCHIVE_TTL = 3 * 24 * 60 * 60
-ARCHIVE_STORAGE_LIMIT = 48 * 1024 * 1024
-ARCHIVE_COUNT_LIMIT = 256
-archives = {}
-archive_bytes = 0
+ARCHIVE_STORAGE_LIMIT = 2_000_000_000
+ARCHIVE_DIR = Path(os.getenv('ARCHIVE_DIR') or Path(os.getenv('DATA_DIR') or Path(__file__).parent / 'data') / 'archives')
+ARCHIVE_TOKEN = re.compile(r'[A-Za-z0-9_-]{43}')
+archive_disk_lock = threading.Lock()
 PUBLIC_BASE_URL = os.getenv('PUBLIC_BASE_URL', '').strip().rstrip('/') or f'http://localhost:{os.getenv("PORT", "8080")}'
 ARCHIVE_HEADERS = {
     'Cache-Control': 'private, no-store',
@@ -308,7 +309,7 @@ async def archive(ch, creator, end):
         body.write((block + await content(m, sticker_cache, invite_cache, attachment_budget) + '</section>').encode())
         previous = m
         if body.tell() > 10 * 1024 * 1024 - 8192:
-            await creator.send(f'Voxly • Архив комнаты «{ch.name}» превышает лимит вложения (10 МиБ).')
+            await creator.send(f'Voxly • Архив комнаты «{ch.name}» превышает лимит одного архива (10 МиБ).')
             return
     if not count:
         return
@@ -316,67 +317,121 @@ async def archive(ch, creator, end):
     head = f'''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>Voxly • {name}</title><style>{CSS}</style>'''.encode()
     transcript = f'''<header><strong>Voxly • Архив чата</strong><h1>{name}</h1>Создана: {stamp(ch.created_at)} · Закрыта: {stamp(end)} UTC · Сообщений: {count}<p>{avatar(creator)} Создатель: {escape(creator.display_name)}</p></header><main>'''.encode() + body.getvalue() + b'</article></main></html>'
     safe = re.sub(r'[^\w -]', '_', ch.name)[:70]
-    token = store_archive(head, transcript, f'Voxly_log_{safe}_{end:%Y-%m-%d}.html')
+    try:
+        token = await asyncio.to_thread(store_archive, head, transcript, f'Voxly_log_{safe}_{end:%Y-%m-%d}.html')
+    except OSError as exc:
+        log.error('Не удалось записать архив комнаты %s (код ОС: %s)', ch.id, exc.errno)
+        await creator.send('Voxly • Не удалось записать архив на диск. Сообщите администратору бота.')
+        return
     if not token:
-        await creator.send('Voxly • Не удалось опубликовать архив: временное хранилище заполнено.')
+        await creator.send('Voxly • Новый архив не сохранён: он превышает дисковую квоту в 2 ГБ.')
         return
     duration = str(end - ch.created_at).split('.')[0]
     link = f'{PUBLIC_BASE_URL}/archive/{token}'
     try:
-        await creator.send(f'Voxly • Архив комнаты «{ch.name}» готов. Время работы: {duration}.\n\nВнимание: любой, у кого есть ссылка, сможет открыть и скачать архив. Не публикуйте её. Ссылка действует до 3 дней, а при перезапуске бота перестанет работать раньше.\n<{link}>', suppress_embeds=True)
-    except (Exception, asyncio.CancelledError):
-        remove_archive(token)
+        await creator.send(f'Voxly • Архив комнаты «{ch.name}» готов. Время работы: {duration}.\n\nВнимание: любой, у кого есть ссылка, сможет открыть и скачать архив. Не публикуйте её. Фиксированного срока хранения нет, но при заполнении хранилища старые архивы удаляются первыми.\n<{link}>', suppress_embeds=True)
+    except discord.HTTPException:
+        await asyncio.to_thread(remove_archive, token)
         raise
 
 
-@dataclass
-class PublishedArchive:
-    head: bytes
-    transcript: bytes
-    filename: str
-    expires: float
-    timer: asyncio.TimerHandle
+def archive_path(token):
+    if ARCHIVE_TOKEN.fullmatch(token):
+        directory = ARCHIVE_DIR / token
+        if not directory.is_symlink():
+            return next((p for p in directory.glob('Voxly_log_*.html') if not p.is_symlink() and p.is_file()), None)
 
 
 def store_archive(head, transcript, filename):
-    global archive_bytes
     size = len(head) + len(transcript)
-    if archive_bytes + size > ARCHIVE_STORAGE_LIMIT or len(archives) >= ARCHIVE_COUNT_LIMIT:
+    if size > ARCHIVE_STORAGE_LIMIT:
         return None
-    token = secrets.token_urlsafe(32)
-    while token in archives:
-        token = secrets.token_urlsafe(32)
-    loop = asyncio.get_running_loop()
-    expires = loop.time() + ARCHIVE_TTL
-    timer = loop.call_at(expires, remove_archive, token)
-    archives[token] = PublishedArchive(head, transcript, filename, expires, timer)
-    archive_bytes += size
-    return token
+    with archive_disk_lock:
+        used = 0
+        existing = []
+        for directory in ARCHIVE_DIR.iterdir():
+            path = archive_path(directory.name)
+            if path:
+                try:
+                    stat = path.stat()
+                except FileNotFoundError:
+                    continue
+                used += stat.st_size
+                existing.append((stat.st_mtime_ns, path, stat.st_size))
+        while True:
+            token = secrets.token_urlsafe(32)
+            directory = ARCHIVE_DIR / token
+            try:
+                directory.mkdir(mode=0o700)
+                break
+            except FileExistsError:
+                continue
+        temporary = directory / '.pending'
+        try:
+            # Reserve space before writing so even the temporary file fits the quota.
+            for _, path, old_size in sorted(existing):
+                if used + size <= ARCHIVE_STORAGE_LIMIT:
+                    break
+                path.unlink(missing_ok=True)
+                used -= old_size
+                if not any(path.parent.iterdir()):
+                    path.parent.rmdir()
+            with temporary.open('xb') as file:
+                file.write(head)
+                file.write(transcript)
+                file.flush()
+                os.fsync(file.fileno())
+            temporary.replace(directory / filename)
+        except OSError:
+            temporary.unlink(missing_ok=True)
+            directory.rmdir()
+            raise
+        return token
 
 
 def remove_archive(token):
-    global archive_bytes
-    item = archives.pop(token, None)
-    if item:
-        item.timer.cancel()
-        archive_bytes -= len(item.head) + len(item.transcript)
+    with archive_disk_lock:
+        path = archive_path(token)
+        if path:
+            path.unlink(missing_ok=True)
+            path.parent.rmdir()
+
+
+def prepare_archive_directory():
+    ARCHIVE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for directory in ARCHIVE_DIR.iterdir():
+        if ARCHIVE_TOKEN.fullmatch(directory.name) and not directory.is_symlink() and directory.is_dir():
+            (directory / '.pending').unlink(missing_ok=True)
+            if not any(directory.iterdir()):
+                directory.rmdir()
 
 
 async def serve_archive(request):
     token = request.match_info.get('token', '')
-    item = archives.get(token) if re.fullmatch(r'[A-Za-z0-9_-]{43}', token) else None
-    if item and item.expires <= asyncio.get_running_loop().time():
-        remove_archive(token)
-        item = None
-    if not item:
-        return web.Response(status=404, text='Voxly • Архив не найден или срок хранения истёк.', headers=ARCHIVE_HEADERS)
+    path = await asyncio.to_thread(archive_path, token)
+    if not path:
+        return web.Response(status=404, text='Voxly • Архив не найден.', headers=ARCHIVE_HEADERS)
     headers = ARCHIVE_HEADERS.copy()
     if request.match_info.get('action') == 'download':
-        headers['Content-Disposition'] = f"attachment; filename=Voxly_log.html; filename*=UTF-8''{quote(item.filename, safe='')}"
-        banner = b''
-    else:
-        banner = f'<div class="voxly-warning" role="note"><b>Внимание:</b> любой, у кого есть ссылка, может открыть и скачать этот архив. Не публикуйте её. Архив доступен до 3 дней, а при перезапуске может исчезнуть раньше.<br><a class="voxly-save" href="/archive/{token}/download">Сохранить HTML</a></div>'.encode()
-    return web.Response(body=item.head + banner + item.transcript, content_type='text/html', charset='utf-8', headers=headers)
+        headers['Content-Disposition'] = f"attachment; filename=Voxly_log.html; filename*=UTF-8''{quote(path.name, safe='')}"
+        headers['Content-Type'] = 'text/html; charset=utf-8'
+        return web.FileResponse(path, headers=headers)
+    banner = f'<div class="voxly-warning" role="note"><b>Внимание:</b> любой, у кого есть ссылка, может открыть и скачать этот архив. Не публикуйте её. Фиксированного срока хранения нет, но при заполнении хранилища старые архивы удаляются первыми.<br><a class="voxly-save" href="/archive/{token}/download">Сохранить HTML</a></div>'.encode()
+    headers['Content-Type'] = 'text/html; charset=utf-8'
+    response = web.StreamResponse(headers=headers)
+    try:
+        source = path.open('rb')
+    except FileNotFoundError:
+        return web.Response(status=404, text='Voxly • Архив не найден.', headers=ARCHIVE_HEADERS)
+    with source:
+        await response.prepare(request)
+        if request.method != 'HEAD':
+            first = await asyncio.to_thread(source.read, 64 * 1024)
+            await response.write(first.replace(b'</style>', b'</style>' + banner, 1))
+            while chunk := await asyncio.to_thread(source.read, 64 * 1024):
+                await response.write(chunk)
+    await response.write_eof()
+    return response
 
 
 @dataclass
@@ -643,6 +698,7 @@ class Voxly(discord.Client):
         if (not public.hostname or public.username is not None or public.path or public.query or public.fragment
                 or (public.scheme != 'https' and not (public.scheme == 'http' and public.hostname in ('localhost', '127.0.0.1', '::1')))):
             raise ValueError('PUBLIC_BASE_URL должен содержать только HTTPS-адрес домена, без пути; HTTP допустим для localhost.')
+        await asyncio.to_thread(prepare_archive_directory)
         app = web.Application()
         async def alive(request):
             return web.Response(text='Voxly работает!')
@@ -658,8 +714,6 @@ class Voxly(discord.Client):
     async def close(self):
         if hasattr(self, 'runner'):
             await self.runner.cleanup()
-        for token in list(archives):
-            remove_archive(token)
         await super().close()
 
 
